@@ -1038,7 +1038,7 @@ class RadioStreamManager:
         return profile_for(self.config).news_window_start_minute
 
     @staticmethod
-    def _is_top_of_hour_news_window(dt: datetime | None = None, start_minute: int = 57, end_minute: int = 2) -> bool:
+    def _is_top_of_hour_news_window(dt: datetime | None, start_minute: int, end_minute: int) -> bool:
         """True around the top of the hour (:<start_minute> through :<end_minute>), when news & traffic start."""
         cur = to_local(dt) if dt else now_local()
         return cur.minute >= start_minute or cur.minute <= end_minute

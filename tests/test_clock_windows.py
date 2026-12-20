@@ -6,6 +6,7 @@ import pytest
 
 from app import clock
 from app.config import ConfigError
+from app.stations import PROFILES
 from app.stream_manager import RadioStreamManager
 
 
@@ -36,7 +37,9 @@ def test_commercial_window_boundaries_follow_amsterdam_minutes(instant, expected
     [("10:56:59", False), ("10:57:00", True), ("11:02:59", True), ("11:03:00", False)],
 )
 def test_news_window_boundaries_follow_amsterdam_minutes(instant, expected):
-    assert RadioStreamManager._is_top_of_hour_news_window(utc(instant)) is expected
+    radio2 = PROFILES["radio2"]
+    window = (radio2.news_window_start_minute, radio2.news_window_end_minute)
+    assert RadioStreamManager._is_top_of_hour_news_window(utc(instant), *window) is expected
 
 
 @pytest.mark.parametrize(("instant", "expected"), [("04:59:30", 0.5), ("05:00:00", 0.37)])
