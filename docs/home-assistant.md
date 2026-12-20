@@ -36,6 +36,10 @@ Ga in Home Assistant naar **Instellingen → Apparaten en diensten → MQTT → 
 - Pauzeer je de speaker zelf, of zet je er iets anders op, dan zet de app **Actief** uit en laat hij de speaker met rust. Zet hem weer aan als je verder wilt.
 - **Zender**, **Speaker** en **Playlist** wijzig je met de keuzelijsten. De app leest de lijsten met speakers en playlists van je Sonos als hij met de broker verbindt en als je een andere speaker kiest.
 
+In de geschiedenis van de sensor **Bron** zie je per uur wanneer de app naar je playlist schakelde (`commercial`), het nieuws oversloeg (`news`) en terugging naar de radio:
+
+![De geschiedenis van de sensor Bron: per uur reclame, nieuws en weer radio](images/home-assistant-source-history.png)
+
 ## 4. Een dashboardkaart
 
 Een eenvoudige kaart met alles wat je tijdens het luisteren nodig hebt:
