@@ -26,6 +26,8 @@ Herstart de container. In de log staat dan `MQTT verbonden met <broker>`. Staat 
 
 Ga in Home Assistant naar **Instellingen → Apparaten en diensten → MQTT → Apparaten**. Daar staat **Top 2000 Non-Stop** met zestien entiteiten. Home Assistant maakt de entity-id's uit de apparaatnaam en de naam van de entiteit, bijvoorbeeld `switch.top_2000_non_stop_actief` en `sensor.top_2000_non_stop_bron`. Controleer ze op de apparaatpagina, want een eerdere installatie of een hernoemd apparaat geeft andere id's. De voorbeelden hieronder gebruiken deze vorm.
 
+![De apparaatpagina van Top 2000 Non-Stop in Home Assistant, met de bediening, de sensoren en de recente activiteit](images/home-assistant-device.png)
+
 ## 3. Dagelijks gebruik
 
 - **Actief** zet je aan om de Top 2000 te luisteren. De app speelt de radio op de gekozen speaker en schakelt bij reclame (en, als **Nieuws overslaan** aan staat, bij nieuws en verkeer) naar je playlist.
