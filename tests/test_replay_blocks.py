@@ -33,9 +33,9 @@ def _good_block_params() -> list:
     ]
 
 
-def _replay(stem: str) -> list[dict]:
+def _replay(stem: str, **cfg) -> list[dict]:
     fixture = FIXTURES / f"{stem}.jsonl"
-    config.STORE.apply(replay_config(fixture))
+    config.STORE.apply({**replay_config(fixture), **cfg})
     return replay(RadioStreamManager(), fixture)
 
 
@@ -68,3 +68,24 @@ def test_good_blocks_match_proef(stem):
 
     assert _shape(actual) == _shape(expected)
     _assert_times(actual, [ev["ts"] for ev in expected])
+
+
+def test_3fm_1400_block_ends_on_final_outro():
+    # 3FM's news window runs to :04, so 14:03:11 is outro 1 and the block ends on the end tune.
+    expected = [
+        ("13:57:21", ("intro", "commercial", "")),
+        ("14:03:11", ("outro", "commercial", "news_traffic")),
+        ("14:05:51", ("intro", "commercial", "second_block")),
+        ("14:09:59", ("outro", "radio", "")),
+    ]
+    _assert_events(_replay(FAILED_BLOCK), expected)
+
+
+def test_radio2_1400_with_window_end_04_skips_news_and_block_2():
+    # With the window to :04, Outro 1 at 14:04:22 starts the news on Spotify and Intro 2 holds block 2.
+    expected = [
+        ("14:00:43", ("intro", "commercial", "")),
+        ("14:04:22", ("outro", "commercial", "news_traffic")),
+        ("14:07:07", ("intro", "commercial", "second_block")),
+    ]
+    _assert_events(_replay("radio2-2026-12-20-1400", news_window_end_minute=4), expected)

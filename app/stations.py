@@ -11,6 +11,7 @@ class StationProfile:
     name: str
     stream_url: str
     tracks_api_url: str
+    news_window_start_minute: int
     news_window_end_minute: int
 
 
@@ -20,6 +21,7 @@ PROFILES: dict[str, StationProfile] = {
         name="NPO Radio 2",
         stream_url="https://icecast.omroep.nl/radio2-bb-mp3",
         tracks_api_url="https://www.nporadio2.nl/api/tracks",
+        news_window_start_minute=57,
         news_window_end_minute=2,
     ),
     "3fm": StationProfile(
@@ -27,6 +29,7 @@ PROFILES: dict[str, StationProfile] = {
         name="NPO 3FM",
         stream_url="https://icecast.omroep.nl/3fm-bb-mp3",
         tracks_api_url="https://www.npo3fm.nl/api/tracks",
+        news_window_start_minute=58,
         news_window_end_minute=4,
     ),
 }
