@@ -75,3 +75,20 @@ def test_outro_outside_the_window_names_the_effective_window_end():
 
     assert manager.mode == "radio"
     assert "buiten nieuws-venster (:58-:04)" in events[-1]["message"]
+
+
+def test_intro_tail_in_second_block_is_blocked_by_the_refreshed_intro_cooldown():
+    # Upstream's Android test of v1.6.0: an intro at 14:03 starts block 2 directly, Intro 2 at 14:07:00
+    # (48.5%) refreshes the intro cooldown, its tail scores 50.1% on the outro a second later.
+    spikes = {
+        "14:03:00": BLOCK_INTRO,
+        "14:07:00": {"intro": 0.485, "intro_full": 0.485},
+        "14:07:01": {"outro": 0.501},
+        "14:09:00": {"outro": 0.83},
+    }
+    _, events = run_stream("radio2", "14:02:30", "14:09:10", spikes)
+
+    assert [(ev["ts"], ev["event"], ev["mode_after"], ev["news_stage_after"]) for ev in events] == [
+        (at("14:03:00"), "intro", "commercial", "second_block"),
+        (at("14:09:00"), "outro", "radio", ""),
+    ]

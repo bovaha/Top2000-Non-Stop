@@ -13,7 +13,8 @@ TOLERANCE_S = 2.0
 
 # Upstream v1.6.0 changes this hour against the proef (recorded under v1.5.x), so it is pinned here:
 # (a) 14:07:08: the proef's Outro 2/2 was the tail of Intro 2, a false return to the radio during the
-#     second ad block; upstream's 14:00 edge-case fix ignores it.
+#     second ad block. Here the manager has just switched over from the radio at 14:07:07, so since_switch
+#     ignores the tail; upstream's cooldown refresh inside a block is guarded in test_break_logic.py.
 # (b) 14:04:21: the 37% blip no longer counts as Intro 2, so the 86% Outro 1 at 14:04:22 falls after :02
 #     and about 2:45 of news and traffic plays on the radio until Intro 2 at 14:07:07.
 V160_EVENTS = {
