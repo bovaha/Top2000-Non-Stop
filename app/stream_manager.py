@@ -3,22 +3,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import queue
 import subprocess
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
 import httpx
 import numpy as np
 
+from .clock import now_local, to_local
 from .chromecast_controller import ChromecastController
-from .config import LOGS_DIR, find_ffmpeg, load_config, save_config
+from .config import LOGS_DIR, ConfigError, find_ffmpeg, load_config, public_config, save_config
+from .stations import profile_for, resolve_stream_url
 from .detector import JingleDetector, SAMPLE_RATE
 from .sonos_controller import SonosController
+from .sonos_guard import PlayerSnapshot, SonosGuard, Verdict
 from .top2000_history import Top2000History
 
 try:
@@ -28,6 +32,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 DETECTION_LOG_PATH = LOGS_DIR / "detection_log.jsonl"
+# Switches the app makes on its own; only these first check whether the user took over the speaker.
+AUTOMATIC_SWITCH_EVENTS = frozenset({"intro", "outro", "safety", "force"})
+SONOS_GUARD_INTERVAL_S = 15.0
+# A slower speaker read counts as unreachable, so it cannot hold up an automatic switch.
+SONOS_GUARD_READ_TIMEOUT_S = 3.0
+_SONOS_UNREACHABLE = PlayerSnapshot(reachable=False, state="", track_uri="", media_uri="")
 
 
 class DelayedAudioBuffer:
@@ -132,6 +142,20 @@ class DelayedAudioBuffer:
                     await asyncio.sleep(wait_seconds)
 
 
+def _server_port() -> int:
+    """PORT from the environment (the port Sonos/Chromecast fetch the stream from); empty means 8000."""
+    raw = os.environ.get("PORT", "").strip()
+    if not raw:
+        return 8000
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"Ongeldige waarde voor PORT: {raw!r} (verwacht een geheel getal tussen 1 en 65535)")
+    return port
+
+
 class RadioStreamManager:
     """Manages live Radio 2 stream ingest, jingle detection, state machine, and WS clients."""
 
@@ -146,10 +170,19 @@ class RadioStreamManager:
         self.chromecast_active: bool = False
         self._sonos_switch_task: asyncio.Task | None = None
         self._chromecast_switch_task: asyncio.Task | None = None
-        self.server_port: int = 8000
+        self.sonos_guard = SonosGuard()
+        self._sonos_guard_task: asyncio.Task | None = None
+        self._last_own_switch_at: float = float("-inf")
+        self._last_own_uri: str = ""
+        self._own_switches_running: int = 0
+        self._last_not_stopped_at: float = float("-inf")
+        self._guard_read: asyncio.Future[PlayerSnapshot] | None = None  # at most one snapshot thread
+        self._guard_read_started: float = float("-inf")
+        self._sonos_unreachable_logged: bool = False
+        self.server_port: int = _server_port()
         self._oembed_cache: dict[str, str] = {}
         self.radio_now_playing: dict[str, Any] = {
-            "source": "NPO Radio 2",
+            "source": profile_for(self.config).name,
             "title": "",
             "artist": "",
             "artwork_url": "",
@@ -164,7 +197,8 @@ class RadioStreamManager:
         }
 
         self.mode: str = "radio"  # "radio" | "commercial" | "manual_spotify"
-        self.stream_status: str = "stopped"  # "stopped" | "connecting" | "live" | "reconnecting" | "error"
+        self._stream_status: str = "stopped"  # "stopped" | "connecting" | "live" | "reconnecting" | "error"
+        self._stream_gap_at: float = time.monotonic()  # when the stream was last not live
         self.stream_error: str = ""
 
         self._running = False
@@ -217,6 +251,7 @@ class RadioStreamManager:
         self._outros_heard_in_break: int = 0
         self._last_intro_heard_at: float = 0.0
         self._last_outro_heard_at: float = 0.0
+        self._last_timer_dt: datetime | None = None
         self._news_stage: str = ""  # "" | "news_traffic" | "second_block"
         self._news_started_at: float | None = None
         self._started_mid_commercial: bool = False
@@ -234,14 +269,82 @@ class RadioStreamManager:
         )
         return info
 
+    @property
+    def station_name(self) -> str:
+        return profile_for(self.config).name
+
+    @property
+    def news_stage(self) -> str:
+        return self._news_stage
+
+    @property
+    def stream_status(self) -> str:
+        return self._stream_status
+
+    @stream_status.setter
+    def stream_status(self, value: str) -> None:
+        if value != "live" or self._stream_status != "live":
+            self._stream_gap_at = time.monotonic()
+        self._stream_status = value
+
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
-        old_url = self.config.get("stream_url")
+        old_station = profile_for(self.config).key
+        old_url = resolve_stream_url(self.config)
         self.config = save_config(updates)
-        new_url = self.config.get("stream_url")
-        if old_url != new_url and self._running:
+        new_url = resolve_stream_url(self.config)
+        if profile_for(self.config).key != old_station:
+            self._apply_station_change()
+        elif old_url != new_url and self._running:
             self._add_event("info", f"Radiostream gewijzigd naar {new_url}")
             asyncio.create_task(self.restart_stream())
+        self._broadcast({"type": "config", "config": public_config(self.config)})
         return self.config
+
+    def _apply_station_change(self) -> None:
+        """Back to radio with the break state of a fresh start, then reconnect on the new station."""
+        name = self.station_name
+        for task in (self._sonos_switch_task, self._chromecast_switch_task):
+            if task and not task.done():
+                task.cancel()
+        # While running, the restart below cancels switch tasks, so the output is re-pointed after it.
+        self._switch_mode(
+            "radio", f"Zender gewijzigd naar {name}", "info", fade_start_delay_ms=0, schedule_output=not self._running
+        )
+        self._commercial_started_at = None
+        self._phase_started_at = None
+        self._news_stage = ""
+        self._news_started_at = None
+        self._outros_heard_in_break = 0
+        self._started_mid_commercial = False
+        self._last_intro_heard_at = 0.0
+        self._last_outro_heard_at = 0.0
+        self._last_intro_score = self._last_outro_score = 0.0
+        self._peak_intro_window.clear()
+        self._peak_outro_window.clear()
+        self.detector.reset_stream_state()
+        self._pause_window_60s.clear()
+        self._spot_pauses_60s = 0
+        self._pause_sec_start = 0.0
+        self._pause_sec_sil_ms = 0
+        self._current_radio_track = ""
+        self._current_track_start = ""
+        self._current_track_end = ""
+        self.radio_now_playing = {
+            "source": name,
+            "title": "",
+            "artist": "",
+            "artwork_url": "",
+            "top2000_peak": None,
+        }
+        if self._running:
+            asyncio.create_task(self._restart_for_station())
+
+    async def _restart_for_station(self) -> None:
+        await self.restart_stream()
+        if self.config.get("output_mode") == "sonos" and self.sonos_active:
+            self._schedule_sonos_switch("radio", 0)
+        elif self.config.get("output_mode") == "chromecast" and self.chromecast_active:
+            self._schedule_chromecast_switch("radio", 0)
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -269,6 +372,7 @@ class RadioStreamManager:
         self._ingest_task = asyncio.create_task(self._ingest_loop())
         self._broadcast_task = asyncio.create_task(self._telemetry_loop())
         self._track_poll_task = asyncio.create_task(self._track_poll_loop())
+        self._sonos_guard_task = asyncio.create_task(self._sonos_guard_loop())
 
     async def stop(self) -> None:
         self._running = False
@@ -278,6 +382,7 @@ class RadioStreamManager:
             self._sonos_switch_task,
             self._chromecast_switch_task,
             self._track_poll_task,
+            self._sonos_guard_task,
         ):
             if task and not task.done():
                 task.cancel()
@@ -290,6 +395,7 @@ class RadioStreamManager:
         self._sonos_switch_task = None
         self._chromecast_switch_task = None
         self._track_poll_task = None
+        self._sonos_guard_task = None
         self.stream_status = "stopped"
         self.audio_buffer.clear()
 
@@ -322,11 +428,22 @@ class RadioStreamManager:
     def _write_diag_log(self, record: dict[str, Any]) -> None:
         """Append a compact JSON line to logs/detection_log.jsonl for offline accuracy analysis."""
         try:
-            payload = {"ts": datetime.now().isoformat(timespec="seconds"), **record}
-            line = json.dumps(payload, ensure_ascii=False) + "\n"
+            mode = self.config.get("diag_log", "full")
+            if mode == "off" or (mode == "events" and record.get("kind") == "sample"):
+                return
+            ts = now_local().replace(tzinfo=None).isoformat(timespec="seconds")
+            line = json.dumps({"ts": ts, **record}, ensure_ascii=False) + "\n"
+            max_bytes = int(self.config.get("diag_log_max_mb", 50)) * 1024 * 1024
             with self._log_lock:
-                DETECTION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-                with DETECTION_LOG_PATH.open("a", encoding="utf-8") as f:
+                path = DETECTION_LOG_PATH
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    size = path.stat().st_size
+                except FileNotFoundError:
+                    size = 0
+                if size and size + len(line.encode("utf-8")) > max_bytes:
+                    os.replace(path, path.with_name(path.name + ".1"))
+                with path.open("a", encoding="utf-8") as f:
                     f.write(line)
         except Exception:
             pass
@@ -386,14 +503,14 @@ class RadioStreamManager:
         return info
 
     async def _track_poll_loop(self) -> None:
-        """Politely fetch current NPO Radio 2 track (with HD cover + Top 2000 stats) and Sonos Now Playing."""
+        """Politely fetch the active station's current track (with HD cover + Top 2000 stats) and Sonos Now Playing."""
         headers = {"User-Agent": "Top2000NonStop/1.0", "Accept": "application/json"}
         tick = 0
         while self._running:
             try:
                 if tick % 3 == 0:
                     async with httpx.AsyncClient(timeout=8.0) as client:
-                        resp = await client.get("https://www.nporadio2.nl/api/tracks", headers=headers)
+                        resp = await client.get(profile_for(self.config).tracks_api_url, headers=headers)
                         if resp.status_code == 200:
                             data = resp.json()
                             items = data.get("data") if isinstance(data, dict) else data
@@ -433,7 +550,7 @@ class RadioStreamManager:
                                     self._current_track_start = start_dt
                                     self._current_track_end = end_dt
                                     self.radio_now_playing = {
-                                        "source": "NPO Radio 2",
+                                        "source": self.station_name,
                                         "title": title,
                                         "artist": artist,
                                         "artwork_url": hd_art,
@@ -509,6 +626,8 @@ class RadioStreamManager:
             "outros_heard": self._outros_heard_in_break,
             "stream_status": self.stream_status,
             "stream_error": self.stream_error,
+            "station": profile_for(self.config).key,
+            "station_name": self.station_name,
             "buffered_seconds": round(self.audio_buffer.buffered_seconds(), 1),
             "sonos_active": self.sonos_active,
             "chromecast_active": self.chromecast_active,
@@ -526,7 +645,7 @@ class RadioStreamManager:
                     1,
                 ),
             },
-            "config": self.config,
+            "config": public_config(self.config),
             "jingles": self.detector.list_jingles(),
             "events": list(self.events),
             "history": list(self.score_history),
@@ -553,10 +672,12 @@ class RadioStreamManager:
         now_override: float | None = None,
         dt_override: datetime | None = None,
         is_mid_break: bool = False,
+        schedule_output: bool = True,
+        detection: bool = False,
     ) -> None:
         now = time.monotonic() if now_override is None else now_override
         prev_mode = self.mode
-        cur_min = (dt_override or datetime.now()).minute
+        cur_min = (to_local(dt_override) if dt_override else now_local()).minute
         already_after_news = 2 <= cur_min <= 12
 
         if prev_mode == "commercial" and self._commercial_started_at is not None:
@@ -613,8 +734,16 @@ class RadioStreamManager:
             }
         )
 
+        if not schedule_output:
+            return
         if self.config.get("output_mode") == "sonos" and self.sonos_active:
-            self._schedule_sonos_switch(new_mode, fade_start_delay_ms)
+            sonos_delay_ms = fade_start_delay_ms
+            if detection:
+                # Fade-out must finish when the tune reaches the speaker.
+                delay_s = float(self.config.get("delay_seconds", 4.0))
+                fade_out_s = float(self.config.get("fade_out_seconds", 1.0))
+                sonos_delay_ms = int(max(0.0, delay_s - fade_out_s) * 1000)
+            self._schedule_sonos_switch(new_mode, sonos_delay_ms, guarded=event_type in AUTOMATIC_SWITCH_EVENTS)
         elif self.config.get("output_mode") == "chromecast" and self.chromecast_active:
             self._schedule_chromecast_switch(new_mode, fade_start_delay_ms)
 
@@ -660,10 +789,11 @@ class RadioStreamManager:
             port,
             self.server_port,
             bool(self.config.get("sonos_use_delayed_stream", True)),
-            str(self.config.get("stream_url", "https://icecast.omroep.nl/radio2-bb-mp3")),
+            resolve_stream_url(self.config),
             name,
+            self.station_name,
         )
-        ev = self._add_event("info", f"Chromecast ({res['device']}) speelt Radio 2 ({res['stream_label']})")
+        ev = self._add_event("info", f"Chromecast ({res['device']}) speelt {self.station_name} ({res['stream_label']})")
         self._broadcast({"type": "event", "event": ev})
         return res
 
@@ -691,7 +821,7 @@ class RadioStreamManager:
             except Exception as exc:
                 logger.warning("Kon Chromecast niet stoppen: %s", exc)
 
-    def _schedule_sonos_switch(self, target_mode: str, fade_start_delay_ms: int) -> None:
+    def _schedule_sonos_switch(self, target_mode: str, fade_start_delay_ms: int, guarded: bool = False) -> None:
         if self._sonos_switch_task and not self._sonos_switch_task.done():
             self._sonos_switch_task.cancel()
 
@@ -699,6 +829,8 @@ class RadioStreamManager:
             try:
                 if fade_start_delay_ms > 0:
                     await asyncio.sleep(fade_start_delay_ms / 1000.0)
+                if guarded and not await self._sonos_left_to_app(join_read=True):
+                    return
                 await self._execute_sonos_mode(target_mode)
             except asyncio.CancelledError:
                 pass
@@ -718,17 +850,29 @@ class RadioStreamManager:
         if not speaker_ip:
             raise ValueError("Kies eerst een Sonos-speaker in het Sonos-paneel.")
 
-        fade_s = float(self.config.get("crossfade_seconds", 2.0))
+        self._own_switches_running += 1
+        try:
+            return await self._play_sonos_mode(speaker_ip, target_mode)
+        finally:
+            self._own_switches_running -= 1
+            self._last_own_switch_at = time.monotonic()
+
+    async def _play_sonos_mode(self, speaker_ip: str, target_mode: str) -> dict[str, Any]:
+        fade_out_s = float(self.config.get("fade_out_seconds", 1.0))
+        fade_in_s = float(self.config.get("fade_in_seconds", 1.0))
         if target_mode == "radio":
             res = await asyncio.to_thread(
                 self.sonos.play_radio,
                 speaker_ip,
                 self.server_port,
                 bool(self.config.get("sonos_use_delayed_stream", True)),
-                str(self.config.get("stream_url", "https://icecast.omroep.nl/radio2-bb-mp3")),
-                fade_s,
+                resolve_stream_url(self.config),
+                fade_out_s,
+                fade_in_s,
+                station_name=self.station_name,
             )
-            ev = self._add_event("info", f"Sonos ({res['speaker']}) speelt Radio 2 ({res['stream_label']})")
+            self._last_own_uri = str(res.get("uri", ""))
+            ev = self._add_event("info", f"Sonos ({res['speaker']}) speelt {self.station_name} ({res['stream_label']})")
             self._broadcast({"type": "event", "event": ev})
             return res
         else:
@@ -740,8 +884,10 @@ class RadioStreamManager:
                 speaker_ip,
                 fav_title,
                 bool(self.config.get("new_track_each_break", False)),
-                fade_s,
+                fade_out_s,
+                fade_in_s,
             )
+            self._last_own_uri = str(res.get("uri", ""))
             detail = res.get("detail", "op shuffle")
             ev = self._add_event("info", f"Sonos ({res['speaker']}) speelt '{res['favorite']}' ({detail})")
             self._broadcast({"type": "event", "event": ev})
@@ -767,6 +913,84 @@ class RadioStreamManager:
                 self._broadcast({"type": "event", "event": ev})
             except Exception as exc:
                 logger.warning("Kon Sonos niet pauzeren: %s", exc)
+            finally:
+                self._last_own_switch_at = time.monotonic()
+
+    async def check_sonos_once(self) -> None:
+        """Periodic check, so an intervention shows before the next break."""
+        if not self.sonos_active or self.config.get("output_mode") != "sonos":
+            return
+        if self._sonos_switch_task and not self._sonos_switch_task.done():
+            return  # a scheduled switch checks the speaker itself right before it plays
+        await self._sonos_left_to_app()
+
+    async def _sonos_left_to_app(self, join_read: bool = False) -> bool:
+        """False when the app must not switch: it is inactive, or the user took over (it goes inactive now).
+
+        join_read: wait for a read already in flight (before a switch) instead of counting it as unreachable.
+        """
+        speaker_ip = str(self.config.get("sonos_speaker_ip", "")).strip()
+        if not speaker_ip:
+            return True
+        snap, started = await self._read_sonos_snapshot(speaker_ip, join_read)
+        if not self.sonos_active:
+            return False
+        if self._own_switches_running or self._last_own_switch_at >= started:
+            return True  # the app played or stopped meanwhile: this snapshot may show a half-done switch
+        verdict = self.sonos_guard.decide(
+            snap,
+            now=time.monotonic(),
+            last_own_switch_at=self._last_own_switch_at,
+            stream_live=self.stream_status == "live",
+            own_uri=self._last_own_uri,
+            last_not_stopped_at=self._last_not_stopped_at,
+            last_stream_gap_at=self._stream_gap_at,
+            stream_delay_s=float(self.config.get("delay_seconds", 4.0)),
+        )
+        if snap.reachable and snap.state != "STOPPED":
+            self._last_not_stopped_at = started
+        if verdict is Verdict.UNREACHABLE:
+            if not self._sonos_unreachable_logged:
+                logger.warning("Sonos niet bereikbaar; app blijft actief en probeert het opnieuw")
+                self._sonos_unreachable_logged = True
+            return True
+        self._sonos_unreachable_logged = False
+        if verdict is Verdict.USER_INTERVENED:
+            self.sonos_active = False
+            ev = self._add_event("info", f"Sonos met rust gelaten: {SonosGuard.reason(snap)}")
+            self._broadcast({"type": "event", "event": ev})
+            return False
+        return True
+
+    async def _read_sonos_snapshot(self, speaker_ip: str, join_read: bool) -> tuple[PlayerSnapshot, float]:
+        """The snapshot and when its read started. At most one read runs; each gets the same time bound
+        from its start, after which it counts as unreachable."""
+        read = self._guard_read
+        if read is None or read.done():
+            read = asyncio.ensure_future(asyncio.to_thread(self.sonos.get_transport_snapshot, speaker_ip))
+            read.add_done_callback(lambda f: f.cancelled() or f.exception())  # no "never retrieved" warning
+            self._guard_read, self._guard_read_started = read, time.monotonic()
+        elif not join_read:
+            return _SONOS_UNREACHABLE, self._guard_read_started
+        started = self._guard_read_started
+        remaining = SONOS_GUARD_READ_TIMEOUT_S - (time.monotonic() - started)
+        if remaining <= 0:
+            return _SONOS_UNREACHABLE, started
+        try:
+            # Shielded: a timeout must not drop the reference while the thread still runs.
+            return await asyncio.wait_for(asyncio.shield(read), remaining), started
+        except TimeoutError:
+            return _SONOS_UNREACHABLE, started
+
+    async def _sonos_guard_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(SONOS_GUARD_INTERVAL_S)
+                await self.check_sonos_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Sonos-controle mislukt: %s", exc)
 
     def set_manual_mode(self, target_mode: str, mid_break: bool = False) -> dict[str, Any]:
         if target_mode not in ("radio", "manual_spotify", "commercial"):
@@ -774,7 +998,7 @@ class RadioStreamManager:
         if target_mode == "commercial":
             self._switch_mode(
                 "commercial",
-                "Direct naar Spotify (lopend reclameblok) — keert bij outro automatisch terug naar Radio 2",
+                f"Direct naar Spotify (lopend reclameblok) — keert bij outro automatisch terug naar {self.station_name}",
                 "manual",
                 fade_start_delay_ms=0,
                 is_mid_break=mid_break,
@@ -790,7 +1014,7 @@ class RadioStreamManager:
         else:
             self._switch_mode(
                 "radio",
-                "Handmatig teruggeschakeld naar Radio 2",
+                f"Handmatig teruggeschakeld naar {self.station_name}",
                 "manual",
                 fade_start_delay_ms=0,
             )
@@ -806,16 +1030,23 @@ class RadioStreamManager:
         base = self._phase_started_at if self._phase_started_at is not None else self._commercial_started_at
         return max(0.0, timeout_s - (now - base))
 
+    def _news_window_end_minute(self) -> int:
+        configured = int(self.config.get("news_window_end_minute", -1))
+        return configured if configured != -1 else profile_for(self.config).news_window_end_minute
+
+    def _news_window_start_minute(self) -> int:
+        return profile_for(self.config).news_window_start_minute
+
     @staticmethod
-    def _is_top_of_hour_news_window(dt: datetime | None = None) -> bool:
-        """True around the top of the hour (:57 through :02), when NPO Radio 2 news & traffic start."""
-        cur = dt or datetime.now()
-        return cur.minute >= 57 or cur.minute <= 2
+    def _is_top_of_hour_news_window(dt: datetime | None, start_minute: int, end_minute: int) -> bool:
+        """True around the top of the hour (:<start_minute> through :<end_minute>), when news & traffic start."""
+        cur = to_local(dt) if dt else now_local()
+        return cur.minute >= start_minute or cur.minute <= end_minute
 
     @staticmethod
     def _is_commercial_window(dt: datetime | None = None) -> bool:
         """True during Radio 2's hourly commercial/news window (:54 through :12)."""
-        cur = dt or datetime.now()
+        cur = to_local(dt) if dt else now_local()
         return cur.minute >= 54 or cur.minute <= 12
 
     def _effective_intro_threshold(self, dt: datetime | None = None) -> float:
@@ -823,7 +1054,7 @@ class RadioStreamManager:
         - Daytime/evening (06:00-23:59) inside :54-:12: base - 8% (min 36%, default 37%)
         - Overnight (00:00-05:59) or mid-hour (:13-:53): base + 5% (max 65%, default 50%).
         """
-        cur = dt or datetime.now()
+        cur = to_local(dt) if dt else now_local()
         base = float(self.config.get("intro_threshold", 0.45))
         if cur.hour >= 6 and self._is_commercial_window(cur):
             return max(0.36, round(base - 0.08, 3))
@@ -856,7 +1087,9 @@ class RadioStreamManager:
     ) -> None:
         skip_news = bool(self.config.get("skip_news_and_traffic", False))
         prefix = "Test-simulatie: " if is_simulation else ""
-        in_news_window = True if is_simulation else self._is_top_of_hour_news_window(current_dt)
+        window_start = self._news_window_start_minute()
+        window_end = self._news_window_end_minute()
+        in_news_window = True if is_simulation else self._is_top_of_hour_news_window(current_dt, window_start, window_end)
 
         if skip_news and self._outros_heard_in_break == 0 and in_news_window:
             self._outros_heard_in_break = 1
@@ -874,10 +1107,10 @@ class RadioStreamManager:
             return
 
         if skip_news and self._outros_heard_in_break == 0 and not in_news_window:
-            reason = f"Reclame-outro buiten nieuws-venster (:58-:02) herkend ({jingle_name}, {int(score * 100)}%) -> Radio 2"
+            reason = f"Reclame-outro buiten nieuws-venster (:{window_start:02d}-:{window_end:02d}) herkend ({jingle_name}, {int(score * 100)}%) -> {self.station_name}"
         else:
             label = "Outro 2/2" if (skip_news and self._outros_heard_in_break >= 1) else "Reclame-outro"
-            reason = f"{prefix}{label} herkend ({jingle_name}, {int(score * 100)}%) -> Radio 2"
+            reason = f"{prefix}{label} herkend ({jingle_name}, {int(score * 100)}%) -> {self.station_name}"
 
         self._switch_mode(
             "radio",
@@ -887,6 +1120,7 @@ class RadioStreamManager:
             score=score,
             jingle=jingle_name,
             now_override=now,
+            detection=not is_simulation,
         )
 
     def simulate_detection(self, kind: str) -> dict[str, Any]:
@@ -923,7 +1157,7 @@ class RadioStreamManager:
             else:
                 self._switch_mode(
                     "radio",
-                    "Test-simulatie: reclame-outro herkend -> Radio 2",
+                    f"Test-simulatie: reclame-outro herkend -> {self.station_name}",
                     "outro",
                     fade_start_delay_ms=0,
                     score=0.91,
@@ -1024,11 +1258,12 @@ class RadioStreamManager:
                     jingle=res["intro_name"],
                     now_override=now,
                     dt_override=dt_override,
+                    detection=True,
                 )
 
         elif self.mode in ("commercial", "manual_spotify"):
             skip_news = bool(self.config.get("skip_news_and_traffic", False))
-            cur_min = (dt_override or datetime.now()).minute
+            cur_min = (to_local(dt_override) if dt_override else now_local()).minute
             base_intro = float(self.config.get("intro_threshold", 0.45))
             is_strong_intro = intro_score >= base_intro and intro_score > outro_score + 0.05
             if is_strong_intro:
@@ -1087,32 +1322,62 @@ class RadioStreamManager:
                         current_dt=dt_override,
                     )
 
+    @staticmethod
+    def _boundary_passed(prev: datetime, cur: datetime, minute: int) -> bool:
+        """True if a local xx:MM:00 lies in (prev, cur]. Compared in UTC, where it is unambiguous
+        across DST changes (Amsterdam offsets are whole hours, so the UTC minute is the same)."""
+        end = cur.astimezone(UTC)
+        boundary = end.replace(minute=minute, second=0, microsecond=0)
+        if boundary > end:
+            boundary -= timedelta(hours=1)
+        return prev.astimezone(UTC) < boundary <= end
+
+    def check_timers(self, now: float, dt: datetime | None = None) -> None:
+        """Safety net: fixed return minute, normal block timeout and 'no 2nd block after news' timeout."""
+        cur = to_local(dt) if dt is not None else now_local()
+        prev, self._last_timer_dt = self._last_timer_dt, cur
+        if self.mode != "commercial" or self._commercial_started_at is None:
+            return
+        minute = int(self.config.get("force_radio_minute", -1))
+        if minute >= 0 and prev is not None and self._boundary_passed(prev, cur, minute):
+            self._switch_mode(
+                "radio",
+                f"Vast terugkeertijdstip (:{minute:02d}) -> automatisch terug naar {self.station_name}",
+                "force",
+                fade_start_delay_ms=0,
+                now_override=now,
+                dt_override=dt,
+            )
+            return
+        if self._news_stage == "news_traffic" and self._news_started_at is not None:
+            if (now - self._news_started_at) >= 300.0:
+                self._switch_mode(
+                    "radio",
+                    f"Geen 2e reclameblok herkend binnen 5 min na outro 1 -> automatisch terug naar {self.station_name}",
+                    "safety",
+                    fade_start_delay_ms=0,
+                    now_override=now,
+                    dt_override=dt,
+                )
+        else:
+            timeout_min = float(self.config.get("safety_timeout_minutes", 8.0))
+            base = self._phase_started_at if self._phase_started_at is not None else self._commercial_started_at
+            if timeout_min > 0 and (now - base) >= timeout_min * 60.0:
+                self._switch_mode(
+                    "radio",
+                    f"Automatisch terugschakelen: na {timeout_min:g} min automatisch terug naar {self.station_name}",
+                    "safety",
+                    fade_start_delay_ms=0,
+                    now_override=now,
+                    dt_override=dt,
+                )
+
     async def _telemetry_loop(self) -> None:
         """Broadcast live telemetry at 5 Hz and enforce the safety-net timeout."""
         while self._running:
             try:
                 now = time.monotonic()
-
-                # Safety net check (covers both normal block timeout and 'no 2nd block after news' timeout)
-                if self.mode == "commercial" and self._commercial_started_at is not None:
-                    if self._news_stage == "news_traffic" and self._news_started_at is not None:
-                        if (now - self._news_started_at) >= 300.0:
-                            self._switch_mode(
-                                "radio",
-                                "Geen 2e reclameblok herkend binnen 5 min na outro 1 -> automatisch terug naar Radio 2",
-                                "safety",
-                                fade_start_delay_ms=0,
-                            )
-                    else:
-                        timeout_min = float(self.config.get("safety_timeout_minutes", 8.0))
-                        base = self._phase_started_at if self._phase_started_at is not None else self._commercial_started_at
-                        if timeout_min > 0 and (now - base) >= timeout_min * 60.0:
-                            self._switch_mode(
-                                "radio",
-                                f"Automatisch terugschakelen: na {timeout_min:g} min automatisch terug naar Radio 2",
-                                "safety",
-                                fade_start_delay_ms=0,
-                            )
+                self.check_timers(now)
 
                 if self.stream_status == "live" and (now - self._log_last_sample_at) >= 1.0:
                     self._log_last_sample_at = now
@@ -1165,6 +1430,8 @@ class RadioStreamManager:
                     {
                         "type": "tick",
                         "mode": self.mode,
+                        "station": profile_for(self.config).key,
+                        "station_name": self.station_name,
                         "news_stage": self._news_stage,
                         "outros_heard": self._outros_heard_in_break,
                         "stream_status": self.stream_status,
@@ -1198,7 +1465,7 @@ class RadioStreamManager:
         """Continuously fetch Icecast MP3 stream, fill delayed buffer, and decode PCM (PyAV or FFmpeg)."""
         backoff = 1.0
         while self._running:
-            url = str(self.config.get("stream_url", "https://icecast.omroep.nl/radio2-bb-mp3"))
+            url = resolve_stream_url(self.config)
             self.stream_status = "connecting"
             self.stream_error = ""
             self.detector.reset_stream_state()
@@ -1331,7 +1598,7 @@ class RadioStreamManager:
                         self.stream_status = "live"
                         self.stream_error = ""
                         backoff = 1.0
-                        self._add_event("info", "Verbonden met NPO Radio 2 live stream")
+                        self._add_event("info", f"Verbonden met {self.station_name} live stream")
 
                         async for chunk in resp.aiter_bytes(chunk_size=4096):
                             if not self._running:

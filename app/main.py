@@ -12,7 +12,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .config import APP_VERSION, GITHUB_RELEASES_API, STATIC_DIR
+from .config import APP_VERSION, GITHUB_RELEASES_API, STATIC_DIR, ConfigError, public_config
+from .mqtt_bridge import MqttBridge
 from .sonos_controller import get_local_ip_for_target
 from .stream_manager import RadioStreamManager
 from .top2000_history import load_top2000_2026
@@ -23,12 +24,15 @@ logging.basicConfig(
 )
 
 manager = RadioStreamManager()
+mqtt_bridge = MqttBridge(manager)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await manager.start()
+    await mqtt_bridge.start()
     yield
+    await mqtt_bridge.stop()
     await manager.stop()
 
 
@@ -74,6 +78,13 @@ class ChromecastWakeRequest(BaseModel):
     fade_seconds: float = 1.5
 
 
+@app.get("/healthz")
+async def healthz():
+    # Liveness and readiness: the process answers. No stream or Sonos state, so an NPO outage
+    # does not restart the pod.
+    return {"ok": True}
+
+
 @app.get("/")
 @app.get("/callback")
 async def serve_index():
@@ -92,15 +103,18 @@ async def get_state():
 
 @app.get("/api/config")
 async def get_config():
-    cfg = dict(manager.config)
+    cfg = public_config(manager.config)
     cfg["public_web_mode"] = PUBLIC_WEB_MODE
     return cfg
 
 
 @app.post("/api/config")
 async def update_config(payload: dict[str, Any]):
-    updated = manager.update_config(payload)
-    return {"ok": True, "config": updated}
+    try:
+        updated = manager.update_config(payload)
+    except ConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "config": public_config(updated)}
 
 
 @app.get("/api/jingles")

@@ -9,6 +9,8 @@ from typing import Any
 
 import soco
 
+from .sonos_guard import PlayerSnapshot
+
 logger = logging.getLogger(__name__)
 
 
@@ -182,9 +184,11 @@ class SonosController:
         port: int = 8000,
         use_delayed_stream: bool = True,
         direct_stream_url: str = "https://icecast.omroep.nl/radio2-bb-mp3",
-        fade_seconds: float = 1.6,
+        fade_out_s: float = 1.0,
+        fade_in_s: float = 1.0,
+        station_name: str = "NPO Radio 2",
     ) -> dict[str, Any]:
-        """Fade Sonos smoothly back to NPO Radio 2 (delayed LAN stream or direct Icecast)."""
+        """Fade Sonos smoothly back to the radio station (delayed LAN stream or direct Icecast)."""
         with self._lock:
             coord, grp = self._get_coordinator_and_group(speaker_ip)
             cur_vol = self._get_volume(coord, grp)
@@ -199,16 +203,15 @@ class SonosController:
             else:
                 clean = direct_stream_url.replace("https://", "").replace("http://", "")
                 uri = f"x-rincon-mp3radio://{clean}"
-                stream_label = "Directe NPO Radio 2 stream"
+                stream_label = f"Directe {station_name} stream"
 
-            half_fade = max(0.3, min(2.5, fade_seconds * 0.5))
             try:
                 if cur_vol > 2:
-                    self._fade_volume(coord, grp, cur_vol, 0, half_fade)
+                    self._fade_volume(coord, grp, cur_vol, 0, fade_out_s)
                 self._capture_queue_resume_state(coord)
-                coord.play_uri(uri, title="NPO Radio 2 (Live)")
+                coord.play_uri(uri, title=f"{station_name} (Live)")
                 time.sleep(0.25)
-                self._fade_volume(coord, grp, 0, target_vol, half_fade)
+                self._fade_volume(coord, grp, 0, target_vol, fade_in_s)
                 return {"ok": True, "speaker": coord.player_name, "uri": uri, "stream_label": stream_label}
             except Exception:
                 self._set_volume(coord, grp, target_vol)
@@ -219,7 +222,8 @@ class SonosController:
         speaker_ip: str,
         favorite_title: str,
         new_track: bool = False,
-        fade_seconds: float = 1.6,
+        fade_out_s: float = 1.0,
+        fade_in_s: float = 1.0,
     ) -> dict[str, Any]:
         """Fade Sonos smoothly to a Sonos Favorite (Spotify playlist), resuming or shuffling."""
         with self._lock:
@@ -240,13 +244,13 @@ class SonosController:
             if cur_vol > 2:
                 self._last_saved_volume = cur_vol
 
-            half_fade = max(0.3, min(2.5, fade_seconds * 0.5))
             detail = "op shuffle"
             try:
                 if cur_vol > 2:
-                    self._fade_volume(coord, grp, cur_vol, 0, half_fade)
+                    self._fade_volume(coord, grp, cur_vol, 0, fade_out_s)
 
                 played_via = "queue"
+                played_uri = ""  # the queue route: the speaker reports x-rincon-queue:
                 try:
                     already_loaded = (
                         self._loaded_favorite_title.lower() == chosen.title.lower()
@@ -319,20 +323,22 @@ class SonosController:
                 except Exception as q_exc:
                     logger.info("Queue-methode niet ondersteund voor '%s' (%s), fallback naar play_uri", chosen.title, q_exc)
                     played_via = "uri"
+                    played_uri = chosen.get_uri()
                     coord.play_uri(
-                        uri=chosen.get_uri(),
+                        uri=played_uri,
                         meta=getattr(chosen, "resource_meta_data", "") or "",
                         title=chosen.title,
                     )
 
                 time.sleep(0.25)
-                self._fade_volume(coord, grp, 0, target_vol, half_fade)
+                self._fade_volume(coord, grp, 0, target_vol, fade_in_s)
                 return {
                     "ok": True,
                     "speaker": coord.player_name,
                     "favorite": chosen.title,
                     "method": played_via,
                     "detail": detail,
+                    "uri": played_uri,
                 }
             except Exception:
                 self._set_volume(coord, grp, target_vol)
@@ -381,6 +387,20 @@ class SonosController:
             }
         except Exception:
             return None
+
+    def get_transport_snapshot(self, speaker_ip: str) -> PlayerSnapshot:
+        """Read state, track URI and media URI of the speaker's group coordinator; unreachable on any error."""
+        # Not under self._lock: an unreachable speaker would hold up manual actions for the request
+        # timeout. The manager discards a snapshot that overlaps its own switch instead.
+        try:
+            coord, _ = self._get_coordinator_and_group(speaker_ip)
+            state = str(coord.get_current_transport_info().get("current_transport_state", "") or "")
+            track_uri = str(coord.get_current_track_info().get("uri", "") or "")
+            media_uri = str(coord.get_current_media_info().get("uri", "") or "")
+        except Exception as exc:
+            logger.debug("Sonos-toestand niet leesbaar: %s", exc)
+            return PlayerSnapshot(reachable=False, state="", track_uri="", media_uri="")
+        return PlayerSnapshot(reachable=True, state=state, track_uri=track_uri, media_uri=media_uri)
 
     def set_volume(self, speaker_ip: str, volume: int) -> int:
         with self._lock:

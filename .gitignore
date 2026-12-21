@@ -1,5 +1,7 @@
 # ---- Persoonlijke gegevens, sleutels & lokale configuratie ----
 config.json
+config.json.tmp
+.fade-migrated
 android-app/keystore.properties
 android-app/local.properties
 *.jks
@@ -7,6 +9,7 @@ android-app/local.properties
 *.p12
 .env
 .env.*
+!.env.example
 
 # ---- Losse kopieën van jingle-audio in de hoofdmap (echte jingles staan in jingles/ en android-app/assets/) ----
 /intro.mp4
@@ -15,6 +18,7 @@ android-app/local.properties
 # ---- Logs & tijdelijke analysebestanden ----
 logs/
 *.jsonl
+!tests/fixtures/replay/*.jsonl
 *.log
 
 # ---- Python & PyInstaller ----
