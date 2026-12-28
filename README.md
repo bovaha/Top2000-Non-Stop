@@ -3,10 +3,10 @@
   <h1>Top 2000 Non-Stop</h1>
   <p><strong>Luister live naar NPO Radio 2 — en vervang elk reclameblok automatisch door jouw eigen Spotify-muziek.</strong></p>
   <p>
+    <a href="https://github.com/bovaha/Top2000-Non-Stop/releases/latest"><img alt="Laatste release" src="https://img.shields.io/github/v/release/bovaha/Top2000-Non-Stop?style=flat-square&color=E30613" /></a>
     <img alt="Android" src="https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-1DB954?style=flat-square" />
     <img alt="PC Web" src="https://img.shields.io/badge/PC%20Web-FastAPI%20%2B%20HTML5-E30613?style=flat-square" />
     <img alt="Speakers" src="https://img.shields.io/badge/Output-Sonos%20%7C%20Chromecast%20%7C%20WiFi%20%7C%20Bluetooth-F9D976?style=flat-square" />
-    <img alt="Built with Gemini Neon" src="https://img.shields.io/badge/Built%20with-Gemini%20Neon-4285F4?style=flat-square" />
   </p>
 </div>
 
@@ -59,15 +59,18 @@ Mocht een *outro-jingle* door een uitzondering gemist worden (bijvoorbeeld doord
 ## Belangrijkste functies
 
 - **Full-Bleed Ambient Speler:** de achtergrond kleurt dynamisch mee met de **HD-albumhoes** (`640×640`) van het nummer dat nu speelt.
-- **Duidelijke bron-schakelaar:** wissel direct tussen **Radio 2** en **Spotify** met live equalizer en heldere statusregel.
+- **Duidelijke bron-schakelaar & slim opstarten tijdens reclame:** wissel direct tussen **Radio 2** en **Spotify** met live equalizer. Start je overdag midden in een reclameblok, dan verschijnt een subtiele 1-tik suggestie (*"Hoor je nu reclame?"*) — en zowel via die knop als handmatig keert de app na de outro automatisch terug naar Radio 2.
+- **Twee detectiemethodes:** kies tussen **Geluidsgolf** (nieuw, standaard — zeer nauwkeurige kruiscorrelatie, ook als een DJ erdoorheen praat) en **Klankpatroon** (klassiek, met instelbare gevoeligheid).
 - **Alle Top 2000-noteringen (1999–2026) offline ingebouwd:** bij elk nummer op Radio 2 én op Spotify zie je direct de **hoogste notering ooit**, het **piekjaar** en het **aantal noteringen** (of *laatst in* bij verdwenen nummers).
-- **Complete Top 2000 van 2026 gids:** open met 1 tik naast Play (bij Radio 2) alle 2.000 nummers per uur — springt van 25 t/m 31 dec automatisch naar het **huidige uur**, inclusief stijgers (`▲`), dalers (`▼`), nieuwe binnenkomers (`★`), Top 10 en zoeken.
+- **Complete Top 2000 van 2026 gids (werkt wereldwijd):** open met 1 tik naast Play alle 2.000 nummers per uur — springt van 25 t/m 31 dec automatisch naar het **huidige Nederlandse uitzenduur (`Europe/Amsterdam`)**, ook als je vanuit het buitenland luistert. Inclusief stijgers (`▲`), dalers (`▼`), nieuwe binnenkomers (`★`), Top 10 en zoeken.
 - **Flexibele audio-output (Spotify Connect-stijl speaker-kiezer):**
-  - **Sonos (Wi-Fi):** stuurt Sonos-kamers rechtstreeks aan over je eigen netwerk (UPnP/SOAP) met vloeiende volume-fades en ondersteuning voor Sonos Favorieten.
-  - **Chromecast (Google Cast):** speelt Radio 2 rechtstreeks over Wi-Fi op Google Nest Audio/Mini, Nest Hub, Chromecast en Google TV, en schakelt tijdens reclame via Spotify Connect over.
+  - **Sonos (Wi-Fi):** stuurt Sonos-kamers rechtstreeks aan over je eigen netwerk (UPnP/SOAP) met vloeiende volume-fades, Sonos Favorieten en expliciete Wi-Fi netwerkbinding + automatische retry (blijft betrouwbaar werken met het scherm uit).
+  - **Chromecast (Google Cast):** speelt Radio 2 rechtstreeks over Wi-Fi op Google Nest Audio/Mini, Nest Hub, Chromecast en Google TV, en schakelt tijdens reclame over via Spotify Connect (inclusief keuze voor een eigen Spotify Connect-apparaat zoals *Music Assistant*).
   - **WiFi-speaker (DLNA / Spotify Connect):** werkt met o.a. WiiM, HEOS, Bluesound en andere netwerkspeakers.
   - **Telefoon / Bluetooth / PC-browser:** werkt direct op oortjes, auto, Bluetooth-box of computer, inclusief 1-tik Spotify klaarzetten en slimme achtergrondcontrole.
+- **Fysieke volumeknoppen (Android):** bedien het volume van Sonos, Chromecast en WiFi-speakers direct met de zijknoppen van je telefoon — zowel in de app als vanaf het vergrendelscherm.
 - **Vorige & Volgende nummer + nummer hervatten:** tijdens Spotify kun je nummers skippen en bij het volgende reclameblok op precies dezelfde seconde verdergaan.
+- **Automatische update-melding (Android & Windows):** controleert bij opstarten (zonder tracking) of er een nieuwere release op GitHub staat en toont dan een directe downloadknop.
 
 ---
 
@@ -110,7 +113,7 @@ Voor de **PC-browser**, **Chromecast** of **WiFi-speaker (Spotify Connect)** maa
 ```text
 ├── app/                       # Python FastAPI backend + webinterface
 │   ├── detector.py            # Klankpatroon-herkenning (8 kHz spectrale correlatie + spotpauzes)
-│   ├── wave_detector.py       # Geluidsgolf-herkenning (kruiscorrelatie met de jingle-opname)
+│   ├── wave_detector.py       # Geluidsgolf-herkenning (kruiscorrelatie op golfvorm)
 │   ├── stream_manager.py      # Icecast ingest, 4s ringbuffer, state machine & WebSockets
 │   ├── sonos_controller.py    # Lokale Sonos UPnP/SoCo bediening
 │   ├── chromecast_controller.py # Native Google Cast (CASTV2) controller
@@ -118,14 +121,18 @@ Voor de **PC-browser**, **Chromecast** of **WiFi-speaker (Spotify Connect)** maa
 │   └── static/                # Full-Bleed Ambient webspeler, Instellingen & Setup
 ├── android-app/               # Zelfstandige Android-app (Kotlin + Jetpack Compose + Media3)
 │   └── app/src/main/kotlin/nl/top2000/radio2skipper/
-│       ├── audio/             # Live MP3->PCM decoder, detector & lokale delay-server
+│       ├── audio/             # Live MP3->PCM decoder, Geluidsgolf- & Klankpatroon-detectors, delay-server
+│       ├── service/           # Radio2Engine, SwitchStateMachine & Foreground MediaSession service
+│       ├── net/               # Wi-Fi netwerkbinding (WifiNetworkBinder) & GitHub UpdateChecker
 │       ├── sonos/             # Native UPnP/SOAP Sonos-controller
 │       ├── cast/              # Native Google Cast (CASTV2) Chromecast-controller
 │       ├── dlna/              # Native DLNA / WiFi-speaker controller
 │       ├── spotify/           # Spotify PKCE OAuth & Connect API controller
 │       ├── data/              # Offline Top 2000 (1999-2026) databases & HD albumhoezen
 │       └── ui/                # Ambient speler, Top 2000 2026 lijst, Instellingen & Setup
+├── tests/                     # Python unit tests voor de golfvorm-detector
 ├── launcher.py                # Entrypoint voor standalone Windows executable
+├── Bouw_Nieuwe_Versie.bat     # Bouwscript voor Android APK + Windows .exe
 └── config.example.json        # Voorbeeldconfiguratie zonder persoonlijke gegevens
 ```
 
@@ -134,7 +141,8 @@ Voor de **PC-browser**, **Chromecast** of **WiFi-speaker (Spotify Connect)** maa
 ## Privacy & Disclaimer
 
 - Dit is een onafhankelijk hobbyproject voor persoonlijk gebruik en is op geen enkele manier gelieerd aan of goedgekeurd door NPO Radio 2, STER, Spotify, Sonos of Google.
-- Alle audio-analyse draait **100% lokaal** op je eigen telefoon of pc; er wordt niets doorgestuurd naar externe servers.
+- **100% lokaal & geen eigen server:** alle audio-analyse draait volledig op je eigen telefoon of pc; er is geen backend, database of tracking.
+- **Geen wachtwoorden:** de app ziet je Spotify-e-mailadres of wachtwoord nooit. Wanneer Spotify Connect nodig is, log je in via Spotify's officiële OAuth 2.0 (PKCE) pagina met je eigen Client ID; het toegangstoken blijft uitsluitend lokaal op je apparaat en kun je altijd intrekken op [spotify.com/account/apps](https://www.spotify.com/account/apps/).
 - Persoonlijke configuratie (`config.json`), logs en Android-signeersleutels staan standaard in `.gitignore`.
 
 ---
@@ -142,4 +150,4 @@ Voor de **PC-browser**, **Chromecast** of **WiFi-speaker (Spotify Connect)** maa
 ## Contributors
 
 - **[@bovaha](https://github.com/bovaha)** — idee, ontwerp & regie
-- **Gemini Neon** *(Google Antigravity)* — mede-ontwikkelaar (code, audio-detectie, Android- & webinterface)
+- **Gemini** *(Google Antigravity)* & **Claude** — AI mede-ontwikkelaars (code, audio-detectie, Android- & webinterface)
