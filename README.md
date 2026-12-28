@@ -20,6 +20,12 @@ Tijdens de Top 2000 op NPO Radio 2 wil je ongestoord genieten van muziek — nie
 
 Beschikbaar als **volledig zelfstandige Android-app** én als **PC-webspeler / Windows `.exe`**.
 
+<p align="center">
+  <img src="docs/screenshot_radio2.jpg" alt="Top 2000 Non-Stop — NPO Radio 2 speler" width="260" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshot_spotify.jpg" alt="Top 2000 Non-Stop — Spotify tijdens reclame" width="260" />
+</p>
+
 ---
 
 ## Hoe werkt het?
