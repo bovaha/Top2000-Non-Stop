@@ -99,6 +99,10 @@ Voor de **PC-browser**, **Chromecast** of **WiFi-speaker (Spotify Connect)** maa
 - Plak je eigen **Client ID** in de app — er worden nooit sleutels gedeeld tussen gebruikers.
 - *(Gebruik je **Sonos** of **Telefoon / Bluetooth** zonder Spotify Connect? Dan heb je géén Spotify Developer Client ID nodig!)*
 
+> **Let op bij Chromecast / Google TV (fout `addUserError 202`):** Spotify staat externe apps met de officiële Web API op veel Chromecasts (o.a. Chromecast Ultra & Google TV) niet toe om de Spotify Cast-app automatisch in te loggen. Twee betrouwbare workarounds zonder onveilige cookie-hacks:
+> 1. **Kies een Spotify Connect-apparaat voor reclame** in de Chromecast-instellingen (bijv. via *Music Assistant* in Home Assistant gekoppeld aan je Chromecast — zodra dat apparaat zichtbaar is in Spotify Connect, slaat de app de Cast-login automatisch over).
+> 2. **Google Home → Audio casten:** kies *Telefoon / Bluetooth* in deze app en cast je telefoonaudio via Google Home naar je Chromecast/TV (of op pc: gebruik *Deze pc (Browser)* + Chrome *Tabblad casten*).
+
 ---
 
 ## Projectstructuur

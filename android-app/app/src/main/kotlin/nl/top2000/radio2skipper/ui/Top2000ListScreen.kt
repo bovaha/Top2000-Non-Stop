@@ -63,6 +63,7 @@ import nl.top2000.radio2skipper.ui.theme.TextMuted
 import nl.top2000.radio2skipper.ui.theme.TopGoldLight
 import java.net.URL
 import java.util.Calendar
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 
 private enum class Top2000FilterTab {
@@ -342,7 +343,7 @@ fun Top2000ListScreen(
             } else {
                 when (activeTab) {
                     Top2000FilterTab.NOW_HOUR -> {
-                        val nowMin = Calendar.getInstance().get(Calendar.MINUTE)
+                        val nowMin = Calendar.getInstance(TimeZone.getTimeZone("Europe/Amsterdam")).get(Calendar.MINUTE)
                         val featured = liveHourTracks.firstOrNull { matchesLiveRadio(it) }
                             ?: liveHourTracks.lastOrNull {
                                 val m = it.timeLabel.substringAfter(":", "0").toIntOrNull() ?: 0

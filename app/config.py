@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 GITHUB_RELEASES_API = "https://api.github.com/repos/bovaha/Top2000-Non-Stop/releases/latest"
 if IS_FROZEN:
     BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))

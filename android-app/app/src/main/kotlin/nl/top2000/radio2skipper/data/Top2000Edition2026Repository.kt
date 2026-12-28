@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.Calendar
+import java.util.TimeZone
 
 data class Top2000Track2026(
     val position: Int,
@@ -91,10 +92,13 @@ object Top2000Edition2026Repository {
         return parsed
     }
 
-    fun currentHourSlot(now: Calendar = Calendar.getInstance()): Top2000HourSlot {
-        val month = now.get(Calendar.MONTH)
-        val day = now.get(Calendar.DAY_OF_MONTH)
-        val hour = now.get(Calendar.HOUR_OF_DAY)
+    fun currentHourSlot(now: Calendar = Calendar.getInstance(TimeZone.getTimeZone("Europe/Amsterdam"))): Top2000HourSlot {
+        val nlCal = Calendar.getInstance(TimeZone.getTimeZone("Europe/Amsterdam")).apply {
+            timeInMillis = now.timeInMillis
+        }
+        val month = nlCal.get(Calendar.MONTH)
+        val day = nlCal.get(Calendar.DAY_OF_MONTH)
+        val hour = nlCal.get(Calendar.HOUR_OF_DAY)
         val isLive = month == Calendar.DECEMBER && day in 25..31
         return Top2000HourSlot(
             dayOfMonth = if (isLive) day else 31,

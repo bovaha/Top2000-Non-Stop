@@ -8,9 +8,30 @@ import subprocess
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator
+
+try:
+    from zoneinfo import ZoneInfo
+    _NL_TZ = ZoneInfo("Europe/Amsterdam")
+except Exception:
+    _NL_TZ = None
+
+
+def now_netherlands() -> datetime:
+    """Return current local wall-clock time in Europe/Amsterdam, even on UTC/overseas machines."""
+    if _NL_TZ is not None:
+        return datetime.now(_NL_TZ).replace(tzinfo=None)
+    # Pure-Python EU CET/CEST fallback (when tzdata is not installed on Windows)
+    utc_now = datetime.now(timezone.utc)
+    y = utc_now.year
+    mar31 = datetime(y, 3, 31, 1, 0, tzinfo=timezone.utc)
+    dst_start = mar31 - timedelta(days=(mar31.weekday() + 1) % 7)
+    oct31 = datetime(y, 10, 31, 1, 0, tzinfo=timezone.utc)
+    dst_end = oct31 - timedelta(days=(oct31.weekday() + 1) % 7)
+    offset_h = 2 if dst_start <= utc_now < dst_end else 1
+    return (utc_now + timedelta(hours=offset_h)).replace(tzinfo=None)
 
 import httpx
 import numpy as np
@@ -559,7 +580,7 @@ class RadioStreamManager:
     ) -> None:
         now = time.monotonic() if now_override is None else now_override
         prev_mode = self.mode
-        cur_min = (dt_override or datetime.now()).minute
+        cur_min = (dt_override or now_netherlands()).minute
         already_after_news = 2 <= cur_min <= 12
 
         if prev_mode == "commercial" and self._commercial_started_at is not None:
@@ -812,13 +833,13 @@ class RadioStreamManager:
     @staticmethod
     def _is_top_of_hour_news_window(dt: datetime | None = None, commercial_elapsed_s: float = 0.0) -> bool:
         """True around top-of-hour news (:57..:02, or :03..:04 when a late Block 1 ran < 5.5 min)."""
-        cur = dt or datetime.now()
+        cur = dt or now_netherlands()
         return cur.minute >= 57 or cur.minute <= 2 or (3 <= cur.minute <= 4 and commercial_elapsed_s < 330.0)
 
     @staticmethod
     def _is_commercial_window(dt: datetime | None = None) -> bool:
         """True during Radio 2's hourly commercial/news window (:54 through :12)."""
-        cur = dt or datetime.now()
+        cur = dt or now_netherlands()
         return cur.minute >= 54 or cur.minute <= 12
 
     def _detection_method(self) -> str:
@@ -829,7 +850,7 @@ class RadioStreamManager:
         - Daytime/evening (06:00-23:59) inside :54-:12: base - 8% (min 36%, default 37%)
         - Overnight (00:00-05:59) or mid-hour (:13-:53): base + 5% (max 65%, default 50%).
         """
-        cur = dt or datetime.now()
+        cur = dt or now_netherlands()
         base = float(self.config.get("intro_threshold", 0.45))
         if cur.hour >= 6 and self._is_commercial_window(cur):
             return max(0.36, round(base - 0.08, 3))
@@ -1063,7 +1084,7 @@ class RadioStreamManager:
 
         elif self.mode in ("commercial", "manual_spotify"):
             skip_news = bool(self.config.get("skip_news_and_traffic", False))
-            cur_min = (dt_override or datetime.now()).minute
+            cur_min = (dt_override or now_netherlands()).minute
             is_strong_intro = intro_score >= base_intro and intro_score > outro_score + 0.05
 
             in_news_block2 = self._news_stage == "news_traffic" and (now - self._last_outro_heard_at) >= 15.0

@@ -1245,6 +1245,23 @@ fun DlnaSpotifyConnectSetupSection(
             }
         }
 
+        if (isChromecast) {
+            Text(
+                "Spotify Connect-apparaat voor reclame (optioneel): kies hieronder bijv. je Chromecast of een Spotify Connect-bridge zoals Music Assistant. Sommige Chromecasts weigeren directe login (fout 202) — dan werkt een Connect-apparaat of Google Home → Audio casten met Telefoon/Bluetooth wél.",
+                color = TextMuted,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+            SelectableRowCard(
+                title = "Automatisch (op Chromecast-naam)",
+                subtitle = "Zoekt automatisch naar '${uiState.settings.chromecastName.ifBlank { "Chromecast" }}' in Spotify Connect",
+                selected = uiState.settings.spotifyConnectDeviceId.isBlank(),
+                onClick = {
+                    engine.updateSettings { it.copy(spotifyConnectDeviceId = "", spotifyConnectDeviceName = "") }
+                },
+            )
+        }
+
         if (uiState.spotifyDevices.isEmpty()) {
             Text(
                 "Geen actieve Spotify Connect-speaker zichtbaar. Tik in de Spotify-app even op je speaker om hem wakker te maken en tik op ↻.",
@@ -1255,7 +1272,12 @@ fun DlnaSpotifyConnectSetupSection(
                 Text("Open Spotify om speaker wakker te maken")
             }
         } else {
-            uiState.spotifyDevices.forEach { dev ->
+            val visibleDevices = if (isChromecast) {
+                uiState.spotifyDevices.filterNot { it.type.equals("Smartphone", ignoreCase = true) }
+            } else {
+                uiState.spotifyDevices
+            }
+            visibleDevices.forEach { dev ->
                 SelectableRowCard(
                     title = "${dev.name} (${dev.type})",
                     subtitle = if (dev.isActive) "Actief • Volume ${dev.volumePercent}%" else "Beschikbaar",

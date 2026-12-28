@@ -310,4 +310,16 @@ class SwitchStateMachineTest {
         val action = SwitchStateMachine().evaluateDetection(input, confirmed)
         assertTrue(action is SwitchAction.SwitchToMode && action.newMode == PlaybackMode.COMMERCIAL)
     }
+
+    @Test
+    fun `top2000 currentHourSlot always converts overseas timezone to Europe Amsterdam`() {
+        // 2026-12-26 13:15 in America/New_York (UTC-5) == 2026-12-26 19:15 in Europe/Amsterdam (UTC+1)
+        val nyCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("America/New_York")).apply {
+            set(2026, java.util.Calendar.DECEMBER, 26, 13, 15, 0)
+        }
+        val slot = nl.top2000.radio2skipper.data.Top2000Edition2026Repository.currentHourSlot(nyCal)
+        assertEquals(26, slot.dayOfMonth)
+        assertEquals(19, slot.hourOfDay)
+        assertTrue(slot.isLiveEditionNow)
+    }
 }

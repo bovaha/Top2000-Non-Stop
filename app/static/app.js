@@ -81,7 +81,7 @@
     t2kLoaded: false,
     t2kTab: "now", // "now" | "pick" | "top10" | "risers" | "new" | "fallers"
     t2kDay: 31,
-    t2kHour: new Date().getHours(),
+    t2kHour: 0,
     t2kIsLiveEdition: false,
     t2kSearchOpen: false,
     t2kSearchQuery: "",
@@ -1209,10 +1209,33 @@
 
   let commercialSuggestTimer = null;
 
+  function getNetherlandsNowParts() {
+    try {
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/Amsterdam",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        hour12: false,
+      }).formatToParts(new Date());
+      const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
+      return {
+        month: map.month, // 1..12
+        day: map.day,
+        hour: map.hour === 24 ? 0 : map.hour,
+        minute: map.minute,
+      };
+    } catch (_) {
+      const d = new Date();
+      return { month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes() };
+    }
+  }
+
   function shouldSuggestCommercialNow() {
-    const now = new Date();
-    const h = now.getHours();
-    const m = now.getMinutes();
+    const nl = getNetherlandsNowParts();
+    const h = nl.hour;
+    const m = nl.minute;
     if (h >= 0 && h <= 5) return false;
     const skipNews = Boolean(state.config.skip_news_and_traffic);
     return skipNews ? (m >= 57 || m <= 7) : (m >= 57 || m === 0 || (m >= 3 && m <= 7));
@@ -1530,11 +1553,11 @@
 
   // ---------- TOP 2000 VAN 2026 (LIJST 3) ----------
   function computeCurrentTop2000Slot() {
-    const now = new Date();
-    const isLive = now.getMonth() === 11 && now.getDate() >= 25 && now.getDate() <= 31;
+    const nl = getNetherlandsNowParts();
+    const isLive = nl.month === 12 && nl.day >= 25 && nl.day <= 31;
     state.t2kIsLiveEdition = isLive;
-    state.t2kDay = isLive ? now.getDate() : 31;
-    state.t2kHour = now.getHours();
+    state.t2kDay = isLive ? nl.day : 31;
+    state.t2kHour = nl.hour;
   }
 
   async function openTop2000Overlay() {
@@ -1595,7 +1618,8 @@
   }
 
   function renderTop2000List() {
-    const nowHr = String(state.t2kIsLiveEdition ? new Date().getHours() : new Date().getHours()).padStart(2, "0");
+    const nlNow = getNetherlandsNowParts();
+    const nowHr = String(nlNow.hour).padStart(2, "0");
     const tabs = [
       ["now", `● Nu (${nowHr}:00)`],
       ["pick", "Kies uur"],
@@ -1652,9 +1676,9 @@
     }
 
     if (state.t2kTab === "now") {
-      const slotDay = state.t2kIsLiveEdition ? new Date().getDate() : 31;
-      const slotHr = new Date().getHours();
-      const slotMin = new Date().getMinutes();
+      const slotDay = state.t2kIsLiveEdition ? nlNow.day : 31;
+      const slotHr = nlNow.hour;
+      const slotMin = nlNow.minute;
       const hourTracks = all.filter((t) => t.day === slotDay && t.hour === slotHr).sort((a, b) => a.unix - b.unix);
       const featured =
         hourTracks.find((t) => matchesLiveRadioTrack(t)) ||

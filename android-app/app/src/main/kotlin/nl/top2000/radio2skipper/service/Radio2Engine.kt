@@ -56,6 +56,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.max
 
 /**
@@ -526,11 +527,18 @@ class Radio2Engine private constructor(private val appContext: Context) {
             val playlists = runCatching { spotifyConnect.listPlaylists() }.getOrDefault(emptyList())
             var updatedSettings = _uiState.value.settings
             if (updatedSettings.spotifyConnectDeviceId.isBlank() && devices.isNotEmpty()) {
-                val chosen = devices.firstOrNull { it.isActive } ?: devices.first()
-                updatedSettings = updatedSettings.copy(
-                    spotifyConnectDeviceId = chosen.id,
-                    spotifyConnectDeviceName = chosen.name,
-                )
+                val eligible = if (updatedSettings.outputMode == OutputMode.CHROMECAST) {
+                    devices.filterNot { it.type.equals("Smartphone", ignoreCase = true) }
+                } else {
+                    devices
+                }
+                val chosen = eligible.firstOrNull { it.isActive } ?: eligible.firstOrNull()
+                if (chosen != null) {
+                    updatedSettings = updatedSettings.copy(
+                        spotifyConnectDeviceId = chosen.id,
+                        spotifyConnectDeviceName = chosen.name,
+                    )
+                }
             }
             if (updatedSettings.spotifyConnectPlaylistUri.isBlank() && playlists.isNotEmpty()) {
                 updatedSettings = updatedSettings.copy(
@@ -746,7 +754,7 @@ class Radio2Engine private constructor(private val appContext: Context) {
 
     fun startListening() {
         if (_uiState.value.isRunning) return
-        val cal = Calendar.getInstance()
+        val cal = nlCalendar()
         val suggestCommercial = SwitchStateMachine.shouldSuggestCommercialSwitch(
             hourOfDay = cal.get(Calendar.HOUR_OF_DAY),
             minuteOfHour = cal.get(Calendar.MINUTE),
@@ -1092,7 +1100,7 @@ class Radio2Engine private constructor(private val appContext: Context) {
             return
         }
         if (st.playbackMode == PlaybackMode.COMMERCIAL && st.newsStage == NewsStage.NEWS_TRAFFIC) {
-            val cal = Calendar.getInstance()
+            val cal = nlCalendar()
             val cfg = currentPolicyConfig(st.settings)
             val act = stateMachine.evaluateDetection(
                 DetectionTickInput(now, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), 0.92f, "simulatie", 0f, "", 0),
@@ -1298,7 +1306,7 @@ class Radio2Engine private constructor(private val appContext: Context) {
 
         val st = _uiState.value
         val cfg = st.settings
-        val cal = Calendar.getInstance()
+        val cal = nlCalendar()
         val curHour = cal.get(Calendar.HOUR_OF_DAY)
         val curMinute = cal.get(Calendar.MINUTE)
         val basePolicy = currentPolicyConfig(cfg)
@@ -1371,7 +1379,7 @@ class Radio2Engine private constructor(private val appContext: Context) {
         isSimulation: Boolean,
     ) {
         val cfg = _uiState.value.settings
-        val curMinute = Calendar.getInstance().get(Calendar.MINUTE)
+        val curMinute = nlCalendar().get(Calendar.MINUTE)
         when (val action = stateMachine.evaluateOutro(now, curMinute, score, jingleName, fadeDelayMs, currentPolicyConfig(cfg), isSimulation)) {
             is SwitchAction.UpdateNewsStage -> {
                 _uiState.update { it.copy(newsStage = action.stage) }
@@ -1396,7 +1404,7 @@ class Radio2Engine private constructor(private val appContext: Context) {
     ) {
         val now = System.currentTimeMillis()
         val previousMode = _uiState.value.playbackMode
-        val curMinute = Calendar.getInstance().get(Calendar.MINUTE)
+        val curMinute = nlCalendar().get(Calendar.MINUTE)
         val closedCommercialMs = stateMachine.commitModeSwitch(
             newMode = newMode,
             nowMs = now,
@@ -1525,11 +1533,18 @@ class Radio2Engine private constructor(private val appContext: Context) {
                     throw IllegalStateException("Radio 2 is gestopt, maar je bent nog niet ingelogd bij Spotify Connect (Instellingen → Spotify-afspeellijst).")
                 }
 
-                // 2. Check whether the Chromecast already shows up in Spotify Connect
-                //    NEVER fall back to a Smartphone or unrelated device ID!
+                // 2. Check whether an explicitly selected Spotify Connect device (e.g. Music Assistant)
+                //    or the Chromecast itself already shows up in Spotify Connect.
+                //    NEVER fall back to a Smartphone!
                 fun matchDevice(list: List<nl.top2000.radio2skipper.model.SpotifyDeviceInfo>, hintId: String): nl.top2000.radio2skipper.model.SpotifyDeviceInfo? {
                     if (hintId.isNotBlank()) {
                         list.firstOrNull { it.id == hintId }?.let { return it }
+                    }
+                    if (cfg.spotifyConnectDeviceId.isNotBlank()) {
+                        list.firstOrNull {
+                            it.id == cfg.spotifyConnectDeviceId &&
+                                !it.type.equals("Smartphone", ignoreCase = true)
+                        }?.let { return it }
                     }
                     if (castDev != null) {
                         list.firstOrNull { it.name.equals(castDev.name, ignoreCase = true) }?.let { return it }
@@ -1538,12 +1553,6 @@ class Radio2Engine private constructor(private val appContext: Context) {
                                 it.name.contains(castDev.name, ignoreCase = true) ||
                                     castDev.name.contains(it.name, ignoreCase = true)
                                 )
-                        }?.let { return it }
-                    }
-                    if (cfg.spotifyConnectDeviceId.isNotBlank()) {
-                        list.firstOrNull {
-                            it.id == cfg.spotifyConnectDeviceId &&
-                                !it.type.equals("Smartphone", ignoreCase = true)
                         }?.let { return it }
                     }
                     return null
@@ -1747,6 +1756,9 @@ class Radio2Engine private constructor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "Radio2Engine"
+        private val NL_TIME_ZONE: TimeZone = TimeZone.getTimeZone("Europe/Amsterdam")
+
+        fun nlCalendar(): Calendar = Calendar.getInstance(NL_TIME_ZONE)
 
         @Volatile private var instance: Radio2Engine? = null
 
@@ -1755,16 +1767,16 @@ class Radio2Engine private constructor(private val appContext: Context) {
                 instance ?: Radio2Engine(context.applicationContext).also { instance = it }
             }
 
-        fun isTopOfHourNewsWindow(minute: Int = Calendar.getInstance().get(Calendar.MINUTE)): Boolean =
+        fun isTopOfHourNewsWindow(minute: Int = nlCalendar().get(Calendar.MINUTE)): Boolean =
             SwitchStateMachine.isTopOfHourNewsWindow(minute)
 
-        fun isCommercialWindow(minute: Int = Calendar.getInstance().get(Calendar.MINUTE)): Boolean =
+        fun isCommercialWindow(minute: Int = nlCalendar().get(Calendar.MINUTE)): Boolean =
             SwitchStateMachine.isCommercialWindow(minute)
 
         fun effectiveIntroThreshold(
             base: Float,
-            minute: Int = Calendar.getInstance().get(Calendar.MINUTE),
-            hour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+            minute: Int = nlCalendar().get(Calendar.MINUTE),
+            hour: Int = nlCalendar().get(Calendar.HOUR_OF_DAY),
         ): Float = SwitchStateMachine.effectiveIntroThreshold(base, hour, minute)
     }
 }
