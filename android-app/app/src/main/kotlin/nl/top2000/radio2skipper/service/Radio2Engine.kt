@@ -73,6 +73,11 @@ class Radio2Engine private constructor(private val appContext: Context) {
     private val localServer = LocalStreamServer(
         buffer = mp3Buffer,
         getDelaySeconds = { _uiState.value.settings.delaySeconds },
+        onStreamClientEvent = { msg ->
+            if (_uiState.value.isRunning && _uiState.value.playbackMode == PlaybackMode.RADIO) {
+                addLog("info", msg)
+            }
+        },
     )
     private val sonosController = SonosController(appContext)
     private val phoneController = PhoneAudioController(appContext)
@@ -781,11 +786,12 @@ class Radio2Engine private constructor(private val appContext: Context) {
         localServer.start()
         startIngestAndTelemetry()
 
-        // Start playback once ~1.5s of buffer is ready (or immediately for direct Sonos stream)
+        // Start playback once enough pre-roll buffer is ready so Sonos gets a solid ~2.5s burst
         scope.launch {
             val cfg = _uiState.value.settings
-            val waitUntil = System.currentTimeMillis() + 3500L
-            while (mp3Buffer.bufferedSeconds() < 1.2f && System.currentTimeMillis() < waitUntil && _uiState.value.isRunning) {
+            val targetPreBufferSec = if (cfg.outputMode == OutputMode.SONOS && cfg.sonosUseDelayedStream) 2.6f else 1.2f
+            val waitUntil = System.currentTimeMillis() + if (targetPreBufferSec > 2f) 4500L else 3500L
+            while (mp3Buffer.bufferedSeconds() < targetPreBufferSec && System.currentTimeMillis() < waitUntil && _uiState.value.isRunning) {
                 delay(150)
             }
             if (!_uiState.value.isRunning) return@launch

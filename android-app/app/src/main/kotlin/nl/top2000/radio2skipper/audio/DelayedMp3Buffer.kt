@@ -3,10 +3,17 @@ package nl.top2000.radio2skipper.audio
 import java.util.ArrayDeque
 
 /**
- * Thread-safe timestamped ring buffer of raw MP3 chunks from the live Icecast stream.
- * Serves both Sonos Wi-Fi and local ExoPlayer delayed by `delaySeconds` behind live analysis.
+ * Thread-safe monotonic-clock ring buffer of raw MP3 chunks from the live Icecast stream.
+ *
+ * Serves Sonos Wi-Fi, Chromecast, DLNA, and local ExoPlayer delayed behind live analysis.
+ * On initial connect, bursts ~2.5s of buffered audio (just like a real Icecast server's
+ * burst-size) so hardware speakers like Sonos immediately fill their internal playback
+ * cushion and never suffer 5-second underrun stalls from Wi-Fi jitter or clock drift.
  */
-class DelayedMp3Buffer(private val maxMillis: Long = 25_000L) {
+class DelayedMp3Buffer(
+    private val maxMillis: Long = 35_000L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
 
     data class Chunk(val seq: Long, val timestampMs: Long, val data: ByteArray)
 
@@ -15,7 +22,7 @@ class DelayedMp3Buffer(private val maxMillis: Long = 25_000L) {
     private var nextSeq = 0L
 
     fun push(data: ByteArray) {
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         synchronized(lock) {
             nextSeq += 1
             chunks.addLast(Chunk(nextSeq, now, data))
@@ -43,40 +50,67 @@ class DelayedMp3Buffer(private val maxMillis: Long = 25_000L) {
 
     /**
      * Blocking streaming helper used by LocalStreamServer client threads.
-     * Continuously writes delayed raw MP3 bytes to `onBytes` until `isRunning()` returns false
-     * or `onBytes` throws (client disconnected).
+     *
+     * Sends an initial [burstMillis] burst on connect without creating a gap afterwards:
+     * - Warm buffer (>= delay + burst): starts at `now - delay - burst` and bursts up to
+     *   `now - delay`, then paces smoothly at `now - delay`.
+     * - Cold start (< delay + burst): waits briefly until at least ~1.8s is buffered (or
+     *   2.5s passes), bursts from the oldest chunk up to `now - effectiveDelay`, and keeps
+     *   that gap-free `effectiveDelay` so Sonos immediately gets a full playback cushion.
      */
     fun streamDelayed(
         getDelaySeconds: () -> Float,
         isRunning: () -> Boolean,
         onBytes: (ByteArray) -> Unit,
+        burstMillis: Long = DEFAULT_BURST_MS,
     ) {
         var cursorSeq: Long? = null
+        var sessionDelayMs = 0L
+        var initialDesiredDelayMs = 0L
+        val connectedAtMs = clockMs()
 
         while (isRunning()) {
-            val delayMs = (getDelaySeconds().coerceIn(0f, 15f) * 1000f).toLong()
-            val now = System.currentTimeMillis()
-            val targetMs = now - delayMs
+            val desiredDelayMs = (getDelaySeconds().coerceIn(0f, 15f) * 1000f).toLong()
+            val now = clockMs()
             val toSend = ArrayList<ByteArray>()
             var waitMs = 120L
 
             synchronized(lock) {
                 if (chunks.isNotEmpty()) {
                     if (cursorSeq == null) {
-                        val startTarget = targetMs - 500L
-                        var chosen = chunks.first()
-                        for (c in chunks) {
-                            if (c.timestampMs <= startTarget) chosen = c else break
-                        }
-                        if (chosen.timestampMs > targetMs + 150L) {
-                            waitMs = (chosen.timestampMs - targetMs).coerceIn(30L, 250L)
+                        val oldestTs = chunks.first().timestampMs
+                        val newestTs = chunks.last().timestampMs
+                        val availableMs = (newestTs - oldestTs).coerceAtLeast(0L)
+                        val minStartBuffer = minOf(burstMillis, 1_800L)
+                        val waitedEnough = (now - connectedAtMs) >= 2_500L
+
+                        if (availableMs < minStartBuffer && !waitedEnough && desiredDelayMs > 0L) {
+                            waitMs = 80L
                         } else {
-                            cursorSeq = chosen.seq
+                            initialDesiredDelayMs = desiredDelayMs
+                            if (availableMs >= desiredDelayMs + burstMillis) {
+                                sessionDelayMs = desiredDelayMs
+                                val burstStartTs = now - sessionDelayMs - burstMillis
+                                var chosen = chunks.first()
+                                for (c in chunks) {
+                                    if (c.timestampMs <= burstStartTs) chosen = c else break
+                                }
+                                cursorSeq = chosen.seq
+                            } else {
+                                // Cold start: immediately burst from oldest chunk so Sonos gets maximum cushion
+                                sessionDelayMs = (availableMs - burstMillis).coerceIn(0L, desiredDelayMs)
+                                cursorSeq = chunks.first().seq
+                            }
                         }
+                    } else if (desiredDelayMs != initialDesiredDelayMs) {
+                        // User explicitly changed delaySeconds in Settings during playback
+                        initialDesiredDelayMs = desiredDelayMs
+                        sessionDelayMs = desiredDelayMs
                     }
 
                     val cur = cursorSeq
                     if (cur != null) {
+                        val targetMs = now - sessionDelayMs
                         val oldest = chunks.first().seq
                         var seq = if (cur < oldest) oldest else cur
                         for (c in chunks) {
@@ -106,5 +140,9 @@ class DelayedMp3Buffer(private val maxMillis: Long = 25_000L) {
                 onBytes(bytes)
             }
         }
+    }
+
+    companion object {
+        const val DEFAULT_BURST_MS = 2_500L
     }
 }

@@ -17,12 +17,14 @@ class LocalStreamServer(
     private val buffer: DelayedMp3Buffer,
     private val getDelaySeconds: () -> Float,
     val port: Int = DEFAULT_PORT,
+    private val onStreamClientEvent: ((String) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val clientPool = Executors.newCachedThreadPool()
     private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
+    private val intentionalCloseClients = ConcurrentHashMap.newKeySet<Socket>()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -61,13 +63,24 @@ class LocalStreamServer(
     fun disconnectActiveClients() {
         val snapshot = activeClients.toList()
         activeClients.clear()
-        snapshot.forEach { sock -> runCatching { sock.close() } }
+        snapshot.forEach { sock ->
+            intentionalCloseClients.add(sock)
+            runCatching { sock.close() }
+        }
     }
 
     private fun handleClient(socket: Socket) {
         activeClients.add(socket)
+        val remoteIp = runCatching { socket.inetAddress?.hostAddress.orEmpty() }.getOrDefault("")
+        val isLanSpeaker = remoteIp.isNotBlank() && !remoteIp.startsWith("127.") && remoteIp != "::1"
+        var startedStreaming = false
+
         socket.use { s ->
             try {
+                runCatching {
+                    s.tcpNoDelay = true
+                    s.sendBufferSize = 65_536
+                }
                 s.soTimeout = 5000
                 val reader = BufferedReader(InputStreamReader(s.getInputStream()))
                 val requestLine = reader.readLine() ?: return
@@ -96,6 +109,7 @@ class LocalStreamServer(
                     append("Cache-Control: no-store, no-cache\r\n")
                     append("Pragma: no-cache\r\n")
                     append("icy-name: NPO Radio 2 (Live)\r\n")
+                    append("icy-br: 192\r\n")
                     append("Connection: close\r\n\r\n")
                 }
                 out.write(headers.toByteArray(Charsets.US_ASCII))
@@ -104,6 +118,7 @@ class LocalStreamServer(
                 if (method == "HEAD") return
 
                 s.soTimeout = 0
+                startedStreaming = true
                 buffer.streamDelayed(
                     getDelaySeconds = getDelaySeconds,
                     isRunning = { running.get() && !s.isClosed },
@@ -112,10 +127,14 @@ class LocalStreamServer(
                         out.flush()
                     },
                 )
-            } catch (_: Exception) {
-                // Client disconnected cleanly
+            } catch (e: Exception) {
+                if (startedStreaming && isLanSpeaker && running.get() && !intentionalCloseClients.contains(s)) {
+                    Log.w(TAG, "LAN speaker $remoteIp stream connection dropped: ${e.message}")
+                    onStreamClientEvent?.invoke("Speaker ($remoteIp) verbrak lokale stream-verbinding — herverbindt...")
+                }
             } finally {
                 activeClients.remove(s)
+                intentionalCloseClients.remove(s)
             }
         }
     }
